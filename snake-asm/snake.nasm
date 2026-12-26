@@ -20,6 +20,22 @@
 ;    CS-relative variables below.
 ;  * Drawing outside an expose handler through GrCreateState(window handle)
 ;    is accepted by the kernel (the window handle is saved from MSG_META_EXPOSED).
+; ---------------------------------------------------------------------------
+; Lesehilfe (deutsch, ergaenzt): Der Ablauf beginnt bei den G1_METHOD-
+; Eintraegen weiter unten. app_open/meta_attach reichen nur an die
+; Prozessklasse weiter; view_exposed merkt sich das Fenster, passt das Raster
+; an (fit_grid/set_grid) und zeichnet alles (draw_all). kbd_char nimmt Tasten
+; entgegen und startet damit die Tick-Kette: post_tick stellt sich selbst
+; MSG_TICK in die Warteschlange, tick macht einen Schritt (step), zeichnet nur
+; die Aenderung (redraw_inc) oder bei Futter/Tod alles neu, wartet delay Ticks
+; und stellt den naechsten Tick. Der gesamte Spielzustand steht in den
+; CS-Variablen am Dateiende: xs/ys sind ein Ringpuffer der Schlange
+; (tail..head, len Glieder), fx/fy das Futter, dir die gewuenschte und movdir
+; die zuletzt wirklich gelaufene Richtung. gen ist eine Generationsnummer:
+; Neustart, Pause und Fensterschliessen erhoehen sie, damit ein schon
+; eingereihter alter Tick sich selbst als veraltet erkennt und nichts mehr
+; tut.
+; ---------------------------------------------------------------------------
 %include "ensemble12.inc"
 %define PROCESS_CLASS 0x40
 %define GWMIN 8                 ; board size limits in cells
@@ -45,6 +61,10 @@ G1_METHOD 0x0049, view_exposed
 G1_METHOD 0x007b, kbd_char       ; MSG_META_KBD_CHAR = 123
 G1_METHOD MSG_TICK, tick
 
+; Prozess-Nachrichten: Oeffnen und Anhaengen haben keine eigene Arbeit, sie
+; gehen unveraendert an die Oberklasse (KCALL 489). Beim Schliessen wird
+; zuerst ein noch nicht gespeicherter Rekord weggeschrieben und der Lauf
+; gestoppt, damit kein Tick mehr ins geschlossene Fenster malt.
 app_open:
  push es
  pop ds
@@ -68,6 +88,11 @@ view_closed:
  KCALL 489
  retf
 
+; Fenster sichtbar: Handle merken (spaetere Zeichenrunden ausserhalb dieser
+; Nachricht brauchen es), aus den Fenstergrenzen Breite/Hoehe als inklusive
+; Koordinaten ableiten (+1), Raster anpassen und erst dann innerhalb von
+; GrBeginUpdate/GrEndUpdate das ganze Bild malen. Der GState wird hier erzeugt
+; und am Ende wieder zerstoert.
 view_exposed:
  mov [cs:win],cx                 ; CX = exposed window handle
  mov di,cx
@@ -86,6 +111,12 @@ view_exposed:
  KCALL 212                       ; GrDestroyState
  retf
 
+; Tastatur: Zuerst Loslassen und Statustasten aussortieren, sonst wuerde z. B.
+; das Loslassen von P die Pause gleich wieder umschalten. Pfeiltasten kommen
+; als VC-Codes 90h..93h in der Reihenfolge hoch, runter, rechts, links; dirmap
+; uebersetzt sie in die interne Richtungsnummer 0=hoch, 1=rechts, 2=runter,
+; 3=links. Buchstaben werden klein gemacht, damit W/A/S/D und R/P ohne
+; Umschalt wirken.
 kbd_char:
  mov [cs:lastcl],cl
  mov [cs:lastch],ch
@@ -122,6 +153,14 @@ kbd_char:
  mov bl,3
  cmp al,'a'
  jne .ignore
+; Richtungswunsch pruefen: Tot oder pausiert heisst ignorieren (in Pause loest
+; nur P weiter). Die Kehrtwende wird gegen movdir, also die zuletzt
+; ausgefuehrte Richtung, geprueft und nicht gegen dir: sonst koennten zwei
+; schnelle Tasten innerhalb eines Ticks die Schlange doch noch in sich selbst
+; drehen. Laeuft der Tick-Kreislauf nicht, startet der erste Tastendruck ihn;
+; laeuft er schon, wird nur gelenkt. loopbad ist der Rueckfall, falls die
+; Nachricht statt eingereiht sofort zugestellt wird: dann ein Schritt je
+; Tastendruck.
 .got:
  cmp byte [cs:dead],0
  jne .ignore
@@ -216,6 +255,10 @@ tick:
  mov byte [cs:loopbad],1         ; fall back to one step per key press
  retf
 
+; Eigenen Tick einreihen: Ziel ist der eigene Prozess, CX traegt die aktuelle
+; Generation mit, damit tick veraltete Nachrichten erkennt. DI=4000h ist
+; MF_FORCE_QUEUE; genau diese Annahme steht oben im Kopf als unverifiziert,
+; deshalb gibt es den loopbad-Rueckfall.
 post_tick:
  KCALL 149                       ; GeodeGetProcessHandle -> BX
  mov cx,[cs:gen]
@@ -228,6 +271,11 @@ post_tick:
  ret
 
 ; ---------------------------------------------------------------- game logic
+; Neues Spiel: Erst einen offenen Rekord sichern, den gespeicherten nur beim
+; allerersten Mal laden (hsloaded), dann alle Zustandsflags auf Anfang,
+; Generation erhoehen (alter Tick wird wertlos) und die Schlange als drei
+; Glieder waagerecht in die Mitte legen: Schwanz links, Kopf rechts, Blick
+; nach rechts. Danach Futter wuerfeln.
 reset_game:
  call flush_best                 ; keep an unsaved best score
  cmp byte [cs:hsloaded],0
@@ -282,6 +330,14 @@ fit_grid:
 .done:
  ret
 
+; Raster aus der Fenstergroesse: Zuerst die kleinen Masse setzen und nur bei
+; wirklich grossem Fenster (BIGW x BIGH) auf doppelte Zelle und groessere
+; Kopfzeile umschalten; gpx/gpx6/gpx7 sind die Pixel- schritte der eigenen
+; 5x7-Schrift. Die Zahlen 100/250 bzw. 200/500 (Spalten der Kopfzeile) und
+; 26/46 (Kopfhoehe) sind Gestaltungs- werte ohne Herleitung im Code. Breite
+; und Hoehe werden gegen Unterlauf und auf 2000/1500 gedeckelt, durch die
+; Zellgroesse geteilt und auf GWMIN..GWMAX bzw. GHMIN..GHMAX begrenzt, damit
+; die Byte-Koordinaten und der 256er-Ringpuffer nie ueberlaufen.
 set_grid:
  mov word [cs:gpx],2              ; small: cell 10, glyph pixel 2, header 26
  mov word [cs:gpx6],12
@@ -361,6 +417,10 @@ rand:                            ; AX = next 16-bit pseudo-random value
  mov [cs:seed],ax
  ret
 
+; Futter setzen: Aus dem Zufallswert wird das hohe Byte genommen und per Rest
+; der Division in den Bereich 0..gw-1 bzw. 0..gh-1 gebracht. Liegt der Punkt
+; auf der Schlange, wird einfach neu gewuerfelt; eine eigene Liste freier
+; Zellen lohnt sich bei dieser Groesse nicht.
 place_food:
 .try:
  call rand
@@ -410,6 +470,15 @@ push_head:                       ; in: AL=x AH=y
  mov [cs:ys+bx],ah
  ret
 
+; Ein Schritt: dir wird zu movdir (ab jetzt gilt diese Richtung als gelaufen),
+; dann den neuen Kopf aus dem alten Kopf plus einem Feld in Blickrichtung
+; bilden. Die Wandpruefung ist vorzeichenlos: -1 wird zu 255 und ist damit
+; automatisch groesser als gw/gh. Frisst die Schlange, bleibt der Schwanz
+; stehen, die ganze alte Schlange blockiert also; sonst wandert der Schwanz
+; zuerst weg (erase/ex/ey merken die zu loeschende Zelle fuer redraw_inc),
+; damit das Feld, das der Schwanz gerade verlaesst, betreten werden darf.
+; Laenge bleibt dann gleich, beim Fressen waechst sie um eins. MAXLEN beendet
+; das Spiel, bevor der Ringpuffer voll laeuft.
 step:
  mov al,[cs:dir]
  mov [cs:movdir],al
@@ -503,6 +572,9 @@ speed_up:                        ; delay = max(TICKMIN, TICKS - score/4)
  mov [cs:delay],ah
  ret
 
+; Rekord nur schreiben, wenn er sich seit dem letzten Schreiben geaendert hat
+; (bestdirty). Das Flag wird vor dem Schreiben geloescht, damit ein Fehler in
+; save_best nicht bei jedem Tick erneut Dateizugriffe ausloest.
 flush_best:
  cmp byte [cs:bestdirty],0
  je .no
@@ -554,6 +626,12 @@ load_best:
  pop ds
  ret
 
+; Rekord schreiben: DS kurz auf CS setzen, weil Dateiname und Puffer im
+; Code-Segment liegen, Kennung 'S','K' plus Wert plus Nullbyte fuellen und die
+; Datei neu anlegen (FileCreate ersetzt den alten Inhalt). Handle aus AX wird
+; ueber den Stapel nach BX gerettet, weil die folgenden Aufrufe AX selbst
+; brauchen. Am Ende DS zurueck, auch im Fehlerfall (.out), sonst liefe der
+; Aufrufer mit falschem DS.
 save_best:
  push ds
  push cs
@@ -584,6 +662,9 @@ save_best:
  ret
 
 ; ------------------------------------------------------------------ drawing
+; Alles neu zeichnen, aber nur wenn es ein Fenster gibt (win<>0). Ausserhalb
+; von view_exposed wird dafuer ein eigener GState auf dem gemerkten Fenster
+; erzeugt und danach wieder zerstoert.
 redraw_now:
  mov di,[cs:win]
  test di,di
@@ -628,6 +709,9 @@ redraw_inc:
  ret
 
 ; AL = value -> three digit glyph indices at [CS:SI]
+; Zahl in drei Ziffern-Glyphen zerlegen: erst Hunderter, dann vom Rest die
+; Zehner, der letzte Rest sind die Einer. Kein ASCII, sondern Indizes in die
+; glyphs-Tabelle (0..9 stehen dort vorn).
 dec3:
  xor ah,ah
  mov bl,100
@@ -642,6 +726,10 @@ dec3:
  ret
 
 ; in: AL=gx AH=gy, DI=GState, area colour already set
+; Eine Rasterzelle fuellen: Gitterkoordinate mal Zellgroesse plus Ursprung,
+; rundum ein Pixel Rand (OX+1 bzw. oy+1, Groesse cell-2), damit zwischen den
+; Gliedern die schwarze Fuge sichtbar bleibt. Die X-Koordinate liegt kurz auf
+; dem Stapel, waehrend Y gerechnet wird, weil MUL AX ueberschreibt.
 fillcell:
  mov bl,ah
  mov cl,[cs:cell]
@@ -664,6 +752,11 @@ fillcell:
  KCALL 336                       ; GrFillRect
  ret
 
+; Vollbild in fester Reihenfolge: Hintergrund, grauer Rahmen, schwarzes Feld,
+; Futter, Koerper vom Schwanz zum Kopf, Kopf in Gelb bzw. Rot wenn tot, dann
+; Punktestand (len-3), Rekord und gegebenenfalls GAME OVER oder PAUSE in der
+; Kopfzeile. Die Farben sind Palettenindizes und reine Gestaltungswerte. Fuer
+; die Texte wird DS auf CS gelegt, weil pixel_string DS:SI liest.
 draw_all:
  cmp byte [cs:inited],0
  jne .ok
@@ -791,6 +884,12 @@ draw_all:
 
 ; 5x7 glyph text drawn with 2x2 rectangles (same routine as the Hello example).
 ; DS:SI = string of glyph indices ended by 0xff, BP = left, BX = top, DI = GState.
+; Eigene 5x7-Schrift: Jedes Zeichen ist ein Index, 0FFh beendet. Index mal 8
+; (sieben Zeilen plus Fuellbyte) zeigt in glyphs; je Zeile entscheidet Bit 10h
+; von links nach rechts, ob ein gpx x gpx grosses Rechteck gemalt wird.
+; Register werden um den Fuellaufruf gerettet, weil KCALL sie veraendern darf.
+; Am Zeilenende geht es um gpx7 zurueck nach oben und um gpx6 (Zeichenbreite
+; plus Abstand) nach rechts zum naechsten Zeichen.
 pixel_string:
  lodsb
  cmp al,0xff
@@ -844,6 +943,10 @@ pixel_string:
  ret
 
 ; Glyph order: 0-9, G A M E O V R, space.
+; Glyphen als Bitmap-Zeilen, je Zeichen 7 Zeilen zu 5 Bit plus ein Nullbyte
+; zum Auffuellen auf 8 Byte. Reihenfolge: Ziffern, dann die Buchstaben fuer
+; GAME OVER, BEST, PAUSE und das Leerzeichen; die Texttabellen darunter
+; (overtxt/pausetxt/bestbuf) sind Indexfolgen.
 glyphs:
  db 14,17,19,21,25,17,14,0
  db 4,12,4,4,4,4,14,0
@@ -876,6 +979,14 @@ statedir: db 'STATE',0
 hsbuf:  db 0,0,0,0
 
 ; ------------------------------------------------------------ game variables
+; Variablen: win/winw/winh Fenster, gw/gh Raster in Zellen, boardw/ boardh
+; dasselbe in Pixeln, cell Zellgroesse, oy Oberkante des Feldes unter der
+; Kopfzeile, hy Grundlinie der Kopfzeile, hx2/hx3 deren Textspalten.
+; inited/dead/running/paused steuern den Ablauf, delay ist die aktuelle
+; Tick-Pause, best/bestdirty/hsloaded der Rekord, loopbad/depth die
+; Tick-Absicherung, erase/ate/ex/ey die Merker fuer das Teil-Neuzeichnen,
+; lastcl/lastch/lastdl nur fuer die DEBUG_KEYS-Anzeige. xs/ys: Ringpuffer,
+; Indizes laufen als Byte von selbst um, deshalb genuegen 256 Eintraege.
 win:    dw 0
 winw:   dw 320
 winh:   dw 180
